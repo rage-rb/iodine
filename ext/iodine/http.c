@@ -1843,6 +1843,10 @@ typedef struct {
 
 #define http_mime_parser2fio(parser) ((http_fio_mime_s *)(parser))
 
+static inline VALUE http_param_key(char *key, size_t key_len) {
+  return rb_str_intern(rb_utf8_str_new(key, key_len));
+}
+
 /** Parse a decoded parameter key and add it to the `params` hash. */
 void http_add_to_params(VALUE params, char *key, size_t key_len, VALUE value) {
   char *pos = NULL;
@@ -1851,11 +1855,11 @@ void http_add_to_params(VALUE params, char *key, size_t key_len, VALUE value) {
   }
 
   if (!pos) {
-    VALUE k = ID2SYM(rb_intern2(key, key_len));
+    VALUE k = http_param_key(key, key_len);
     rb_hash_aset(params, k, value);
   } else {
     VALUE arr = Qnil, hsh = Qnil, hsh_key = Qnil;
-    VALUE k = ID2SYM(rb_intern2(key, pos - key));
+    VALUE k = http_param_key(key, pos - key);
     char *k_pos, *end = key + key_len;
     uint8_t depth = 0;
 
@@ -1903,7 +1907,7 @@ void http_add_to_params(VALUE params, char *key, size_t key_len, VALUE value) {
         }
 
         VALUE prev_hsh_key = hsh_key;
-        hsh_key = ID2SYM(rb_intern2(pos + 1, k_pos - pos - 1));
+        hsh_key = http_param_key(pos + 1, k_pos - pos - 1);
 
         if (hsh != Qnil) {
           VALUE existing = rb_hash_aref(hsh, prev_hsh_key);
@@ -1930,7 +1934,8 @@ void http_add_to_params(VALUE params, char *key, size_t key_len, VALUE value) {
               n_pos_end++;
 
               if (*n_pos_end == ']') {
-                VALUE nested_key = ID2SYM(rb_intern2(n_pos_start + 1, n_pos_end - n_pos_start - 1));
+                VALUE nested_key = http_param_key(
+                    n_pos_start + 1, n_pos_end - n_pos_start - 1);
                 Check_Type(nested_val, T_HASH);
                 nested_val = rb_hash_aref(nested_val, nested_key);
                 n_pos_start = ++n_pos_end;

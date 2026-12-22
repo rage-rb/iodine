@@ -531,6 +531,22 @@ RSpec.describe Iodine::Rack::Utils do
   describe "#parse_urlencoded_nested_query" do
     subject { described_class.parse_urlencoded_nested_query(q) }
 
+    it "allows symbols created from parameter names to be garbage collected" do
+      prefix = "__iodine_param_#{Process.pid}_#{object_id}_"
+
+      200.times do |i|
+        described_class.parse_urlencoded_nested_query(
+          "#{prefix}plain_#{i}=1&" \
+          "#{prefix}root_#{i}[][#{prefix}data_#{i}][#{prefix}first_#{i}]=1&" \
+          "#{prefix}root_#{i}[][#{prefix}data_#{i}][#{prefix}second_#{i}]=2"
+        )
+      end
+
+      GC.start(full_mark: true, immediate_sweep: true)
+
+      expect(Symbol.all_symbols.none? { |symbol| symbol.to_s.start_with?(prefix) }).to be(true)
+    end
+
     context "with unencoded plain params" do
       let(:q) { "name=ross&occupation=paleontologist" }
 
