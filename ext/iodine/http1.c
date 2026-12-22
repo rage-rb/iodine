@@ -661,18 +661,15 @@ static int http1_on_body_chunk(http1_parser_s *parser, char *data,
     *body = fiobj_data_newstr();
   }
   /* Switch to a tmpfile once the body outgrows the threshold */
-  intptr_t len = fiobj_data_len(*body);
-  if (len <= HTTP_MAX_HEADER_LENGTH &&
-      len + (intptr_t)data_len > HTTP_MAX_HEADER_LENGTH) {
+  if (parser->state.read <= HTTP_MAX_HEADER_LENGTH &&
+      parser->state.read + (intptr_t)data_len > HTTP_MAX_HEADER_LENGTH) {
     FIOBJ file = fiobj_data_newtmpfile();
     if (!file) {
       http_send_error(&http1_pr2handle(parser2http(parser)), 500);
       return -1;
     }
-    if (len) {
-      fio_str_info_s mem = fiobj_obj2cstr(*body);
-      fiobj_data_write(file, mem.data, mem.len);
-    }
+    fio_str_info_s mem = fiobj_obj2cstr(*body);
+    fiobj_data_write(file, mem.data, mem.len);
     fiobj_free(*body);
     *body = file;
   }
