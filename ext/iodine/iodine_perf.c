@@ -26,6 +26,7 @@ static VALUE iodine_perf_queued_connections(VALUE self) {
  *
  * Enables event loop utilization (ELU) tracking.
  * Disabled by default.
+ * A running reactor activates tracking at its next poll boundary.
  *
  * Returns true (calling it more than once does nothing).
  */
@@ -41,7 +42,7 @@ static VALUE iodine_perf_elu_enable_idle_time(VALUE self) {
  * Reads both ELU counters at a single point in time, so that idle and
  * elapsed always belong to the same instant.
  *
- * Returns nil unless ELU tracking was enabled; otherwise
+ * Returns nil unless ELU tracking is active; otherwise
  * [idle_time_ns, elapsed_ns], both increasing Integer counts.
  */
 static VALUE iodine_perf_elu_snapshot(VALUE self) {

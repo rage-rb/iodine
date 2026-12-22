@@ -1072,12 +1072,13 @@ struct timespec fio_last_tick(void);
  * Enables event-loop utilization (ELU) tracking.
  *
  * Off by default; calling this more than once does nothing.
- * Counters start measuring from this moment. Forked workers
- * start fresh on their own (see `fio_on_fork`).
+ * If the reactor is already running, counters start at its next poll boundary;
+ * snapshots return 0s until then. Forked workers start fresh on their own (see
+ * `fio_on_fork`).
  */
 void fio_elu_enable(void);
 
-/** Returns non-zero once ELU tracking was enabled. */
+/** Returns non-zero once ELU tracking is active. */
 int fio_elu_is_enabled(void);
 
 /**
@@ -2132,6 +2133,8 @@ int fio_pubsub_is_attached(fio_pubsub_engine_s *engine);
 
 /* C11 Atomics are defined? */
 #if defined(__ATOMIC_RELAXED)
+/** An atomic load operation */
+#define fio_atomic_load(p_obj) __atomic_load_n((p_obj), __ATOMIC_SEQ_CST)
 /** An atomic exchange operation, returns previous value */
 #define fio_atomic_xchange(p_obj, value)                                       \
   __atomic_exchange_n((p_obj), (value), __ATOMIC_SEQ_CST)
@@ -2146,6 +2149,8 @@ int fio_pubsub_is_attached(fio_pubsub_engine_s *engine);
 
 /* Select the correct compiler builtin method. */
 #elif __has_builtin(__sync_add_and_fetch)
+/** An atomic load operation */
+#define fio_atomic_load(p_obj) __sync_add_and_fetch((p_obj), 0)
 /** An atomic exchange operation, ruturns previous value */
 #define fio_atomic_xchange(p_obj, value)                                       \
   __sync_val_compare_and_swap((p_obj), *(p_obj), (value))
@@ -2155,6 +2160,8 @@ int fio_pubsub_is_attached(fio_pubsub_engine_s *engine);
 #define fio_atomic_sub(p_obj, value) __sync_sub_and_fetch((p_obj), (value))
 
 #elif __GNUC__ > 3
+/** An atomic load operation */
+#define fio_atomic_load(p_obj) __sync_add_and_fetch((p_obj), 0)
 /** An atomic exchange operation, ruturns previous value */
 #define fio_atomic_xchange(p_obj, value)                                       \
   __sync_val_compare_and_swap((p_obj), *(p_obj), (value))

@@ -652,10 +652,19 @@ static uint64_t fio_elu_window_start = 0;
  * continuously, so a read never misses waiting time.
  */
 static uint64_t fio_elu_entry_time = 0;
-/* guards fio_acc_idle_acc + fio_elu_entry_time against readers from other threads. */
+/* Guards all ELU timestamps and counters against readers from other threads. */
 static fio_lock_i fio_elu_lock = FIO_LOCK_INIT;
-/* Disabled by default the reactor follows its original path when off. */
-static int fio_elu_enabled_flag = 0;
+enum {
+  FIO_ELU_DISABLED = 0,
+  FIO_ELU_PENDING = 1,
+  FIO_ELU_ACTIVE = 2,
+};
+/* Disabled by default; runtime activation is completed by the reactor. */
+static uintptr_t fio_elu_state = FIO_ELU_DISABLED;
+
+static inline uintptr_t fio_elu_state_get(void) {
+  return fio_atomic_load(&fio_elu_state);
+}
 
 /** Monotonic nanosecond timestamp (failures read as 0 and are skipped). */
 static uint64_t fio_elu_monotonic_ns(void) {
@@ -668,38 +677,74 @@ static uint64_t fio_elu_monotonic_ns(void) {
   return ((uint64_t)ts.tv_sec * 1000000000UL) + (uint64_t)ts.tv_nsec;
 }
 
+/* Activates a fresh measurement window. `fio_elu_lock` must be held. */
+static inline int fio_elu_activate_locked(void) {
+  uint64_t now = fio_elu_monotonic_ns();
+  if (!now) {
+    return 0;
+  }
+
+  fio_elu_idle_acc = 0;
+  fio_elu_entry_time = 0;
+  fio_elu_window_start = now;
+  fio_atomic_xchange(&fio_elu_state, FIO_ELU_ACTIVE);
+  return 1;
+}
+
 /* public API.   */
 void fio_elu_enable(void) {
-  if (fio_elu_enabled_flag) {
+  if (fio_elu_state_get() != FIO_ELU_DISABLED) {
     return;
   }
 
   fio_lock(&fio_elu_lock);
-  fio_elu_idle_acc = 0;
-  fio_elu_entry_time = 0;
+  if (fio_elu_state_get() == FIO_ELU_DISABLED) {
+    if (fio_is_running()) {
+      fio_atomic_xchange(&fio_elu_state, FIO_ELU_PENDING);
+    } else if (!fio_elu_activate_locked()) {
+      /* Retry activation at the first poll boundary if the clock failed. */
+      fio_atomic_xchange(&fio_elu_state, FIO_ELU_PENDING);
+    }
+  }
   fio_unlock(&fio_elu_lock);
-  fio_elu_window_start = fio_elu_monotonic_ns();
-  fio_elu_enabled_flag = 1;
 }
 
 /* public API. */
-int fio_elu_is_enabled(void) { return fio_elu_enabled_flag; }
+int fio_elu_is_enabled(void) {
+  return fio_elu_state_get() == FIO_ELU_ACTIVE;
+}
+
+/** Activates a pending runtime request at a clean reactor boundary. */
+static inline int fio_elu_poll_prepare(void) {
+  uintptr_t state = fio_elu_state_get();
+  if (state != FIO_ELU_PENDING) {
+    return state == FIO_ELU_ACTIVE;
+  }
+
+  fio_lock(&fio_elu_lock);
+  if (fio_elu_state_get() == FIO_ELU_PENDING) {
+    fio_elu_activate_locked();
+  }
+  state = fio_elu_state_get();
+  fio_unlock(&fio_elu_lock);
+  return state == FIO_ELU_ACTIVE;
+}
 
 /* public API. */
 void fio_elu_snapshot(uint64_t *idle_out, uint64_t *elapsed_out) {
   uint64_t idle_time = 0;
   uint64_t entry_time = 0;
+  uint64_t window_start = 0;
   uint64_t now = 0;
   uint64_t elapsed = 0;
 
-  if (fio_elu_enabled_flag) {
+  if (fio_elu_state_get() == FIO_ELU_ACTIVE) {
     fio_lock(&fio_elu_lock);
     idle_time = fio_elu_idle_acc;
     entry_time = fio_elu_entry_time;
-    fio_unlock(&fio_elu_lock);
-
-    /* one reading binds both counters to the same instant. */
+    window_start = fio_elu_window_start;
     now = fio_elu_monotonic_ns();
+    fio_unlock(&fio_elu_lock);
 
     /* a wait in progress counts as idle for its elapsed so far. */
     if (entry_time && now > entry_time) {
@@ -707,8 +752,8 @@ void fio_elu_snapshot(uint64_t *idle_out, uint64_t *elapsed_out) {
     }
 
     /* elapsed, same window as idle. */
-    if (now && now > fio_elu_window_start) {
-      elapsed = now - fio_elu_window_start;
+    if (now && now > window_start) {
+      elapsed = now - window_start;
     }
   }
   *idle_out = idle_time;
@@ -723,36 +768,34 @@ void fio_elu_snapshot(uint64_t *idle_out, uint64_t *elapsed_out) {
 static inline void fio_elu_poll_enter(void) {
   uint64_t entry_time;
 
-  if (!fio_elu_enabled_flag) {
-    return;
-  }
-
-  entry_time = fio_elu_monotonic_ns();
-  if (!entry_time) {
+  if (fio_elu_state_get() != FIO_ELU_ACTIVE) {
     return;
   }
 
   fio_lock(&fio_elu_lock);
-  fio_elu_entry_time = entry_time;
+  entry_time = fio_elu_monotonic_ns();
+  if (entry_time) {
+    fio_elu_entry_time = entry_time;
+  }
   fio_unlock(&fio_elu_lock);
 }
 
 /**
  * A wait just finished: move the measured interval into the accumulator and
  * clear the entry stamp under the lock, so that readers always observe the
- * pair (idle, entry) consistently. The exit timestamp is captured before the
- * lock: contention here is overhead, not event provider waiting, and must
- * not inflate the measured idle interval.
+ * pair (idle, entry) consistently. The timestamp is captured under the same
+ * lock so a snapshot can't fold the in-progress wait into a later `now` than
+ * the exit goes on to record.
  */
 static inline void fio_elu_poll_exit(void) {
   uint64_t exit_time, entry_time;
 
-  if (!fio_elu_enabled_flag) {
+  if (fio_elu_state_get() != FIO_ELU_ACTIVE) {
     return;
   }
 
-  exit_time = fio_elu_monotonic_ns();
   fio_lock(&fio_elu_lock);
+  exit_time = fio_elu_monotonic_ns();
   entry_time = fio_elu_entry_time;
   fio_elu_entry_time = 0;
   if (entry_time && exit_time > entry_time) {
@@ -2269,7 +2312,7 @@ static size_t fio_poll(void) {
 
   /* ELU: a blocking wait with a timeout counts as idle; a zero-timeout wait
    * or a disabled ELU follows the original path untouched. */
-  int elu_measure = fio_elu_enabled_flag && timeout_millisec > 0;
+  int elu_measure = fio_elu_poll_prepare() && timeout_millisec > 0;
   if (elu_measure) {
     fio_elu_poll_enter();
   }
@@ -2473,7 +2516,7 @@ static size_t fio_poll(void) {
 
   /* ELU: a blocking wait with a timeout counts as idle; a zero-timeout wait
    * or a disabled ELU follows the original path untouched. */
-  int elu_measure = fio_elu_enabled_flag && timeout_millisec > 0;
+  int elu_measure = fio_elu_poll_prepare() && timeout_millisec > 0;
   if (elu_measure) {
     fio_elu_poll_enter();
   }
@@ -2637,7 +2680,7 @@ static size_t fio_poll(void) {
   int timeout = fio_timer_calc_first_interval();
   size_t count = 0;
 
-  int elu_measure = fio_elu_enabled_flag && timeout > 0;
+  int elu_measure = fio_elu_poll_prepare() && timeout > 0;
   if (start == end) {
     /* no sockets: throttling instead of polling still counts as waiting. */
     if (elu_measure) {
@@ -2832,6 +2875,7 @@ static size_t fio_poll(void) {
     }
   }
 
+  fio_elu_poll_prepare();
   if (WSAPoll(list, j, 1) == SOCKET_ERROR) {
     int error = WSAGetLastError();
     FIO_LOG_DEBUG("fio_poll WSAPoll error %i", error);
@@ -4725,11 +4769,12 @@ static void fio_on_fork(void) {
   /* ELU: the child inherits a copy restart with a fresh window. A parent
    * thread may have held the lock mid-transfer, so reset it like the others. */
   fio_elu_lock = FIO_LOCK_INIT;
-  fio_elu_idle_acc = 0;
-  fio_elu_entry_time = 0;
-
-  if (fio_elu_enabled_flag) {
-    fio_elu_window_start = fio_elu_monotonic_ns();
+  if (fio_elu_state_get() != FIO_ELU_DISABLED) {
+    fio_lock(&fio_elu_lock);
+    if (!fio_elu_activate_locked()) {
+      fio_atomic_xchange(&fio_elu_state, FIO_ELU_PENDING);
+    }
+    fio_unlock(&fio_elu_lock);
   }
 
 #if defined(__linux__)

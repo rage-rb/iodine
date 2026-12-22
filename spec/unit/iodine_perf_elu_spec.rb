@@ -63,6 +63,38 @@ RSpec.describe Iodine::Perf do
       expect(Iodine::Perf.elu_snapshot[1]).to be >= e1
     end
 
+    it "starts a runtime-enabled window at the next poll boundary" do
+      out = fresh_ruby(<<~RUBY)
+        require "iodine"
+        Iodine.verbosity = 0
+        Iodine.workers = 1
+
+        Iodine.on_state(:on_start) do
+          # Keep the reactor in a wait that began while ELU was disabled.
+          Iodine.run_after(600) {}
+
+          Thread.new do
+            sleep 0.1
+            Iodine::Perf.elu_enable_idle_time!
+            pending = Iodine::Perf.elu_snapshot
+
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+            until (active = Iodine::Perf.elu_snapshot)
+              raise "ELU did not activate" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+              sleep 0.01
+            end
+
+            puts [pending.nil?, active[1] < 300_000_000].join(" ")
+            Iodine.stop
+          end
+        end
+
+        Iodine.start
+      RUBY
+
+      expect(out).to eq("true true")
+    end
+
     it "counters never decrease" do
       Iodine::Perf.elu_enable_idle_time!
       a = Iodine::Perf.elu_snapshot
